@@ -146,7 +146,7 @@ class _SetupPageState extends State<SetupPage> with WidgetsBindingObserver {
             children: [
               ClipRRect(
                 borderRadius: BorderRadius.circular(24),
-                child: Image.asset('assets/icons/chat.png', width: 96, height: 96),
+                child: Image.asset('assets/icons/store.png', width: 96, height: 96),
               ),
               const SizedBox(height: 24),
               const Text(
@@ -389,7 +389,7 @@ class AppsTab extends StatelessWidget {
             children: [
               ClipRRect(
                 borderRadius: BorderRadius.circular(10),
-                child: Image.asset('assets/icons/chat.png', width: 40, height: 40),
+                child: Image.asset('assets/icons/store.png', width: 40, height: 40),
               ),
               const SizedBox(width: 12),
               const Column(
