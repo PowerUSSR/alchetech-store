@@ -25,7 +25,10 @@ class MainActivity : FlutterActivity() {
                             val pkgs = call.argument<List<String>>("packages") ?: emptyList()
                             result.success(pkgs.associateWith { StoreCore.installedBuild(this, it) })
                         }
-                        "state" -> result.success(StoreCore.state(this).toString())
+                        "state" -> {
+                            StoreCore.reconcile(this)
+                            result.success(StoreCore.state(this).toString())
+                        }
                         "runNow" -> {
                             UpdateWorker.runNow(this, call.argument<String>("pkg"))
                             result.success(null)

@@ -89,12 +89,55 @@ object StoreCore {
         saveState(ctx, s)
     }
 
+    /**
+     * Убрать «зависшие» состояния. Пример: магазин обновлял сам себя —
+     * Android закрыл его посреди установки, и ответ «установлено» не дошёл.
+     * Если нужная сборка уже стоит — считаем установку завершённой.
+     * Если скачивание/установка висят дольше 20 минут — сбрасываем.
+     */
+    fun reconcile(ctx: Context) {
+        val apps = state(ctx).optJSONObject("apps") ?: return
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        for (pkg in apps.keys().asSequence().toList()) {
+            val a = apps.optJSONObject(pkg) ?: continue
+            val status = a.optString("status")
+            if (status !in listOf("downloading", "installing", "waiting", "pending_user")) continue
+            val build = a.optLong("build", 0)
+            if (build > 0 && installedBuild(ctx, pkg) >= build) {
+                setAppState(ctx, pkg, "done", 1.0, build, "Установлено")
+                addHistory(ctx, pkg, build, status != "pending_user")
+                continue
+            }
+            if (status == "downloading" || status == "installing") {
+                val at = try { fmt.parse(a.optString("at"))?.time ?: 0L } catch (e: Exception) { 0L }
+                if (System.currentTimeMillis() - at > 20 * 60 * 1000L) {
+                    setAppState(ctx, pkg, "error", 0.0, build, "Прервано. Нажмите «Обновить»")
+                }
+            }
+        }
+    }
+
+    /** Идёт ли уже скачивание или установка этой программы (не старше 10 минут). */
+    private fun inProgress(ctx: Context, pkg: String): Boolean {
+        val a = state(ctx).optJSONObject("apps")?.optJSONObject(pkg) ?: return false
+        if (a.optString("status") !in listOf("downloading", "installing")) return false
+        val at = try {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).parse(a.optString("at"))?.time ?: 0L
+        } catch (e: Exception) { 0L }
+        return System.currentTimeMillis() - at < 10 * 60 * 1000L
+    }
+
     fun appStatus(ctx: Context, pkg: String): String =
         state(ctx).optJSONObject("apps")?.optJSONObject(pkg)?.optString("status") ?: ""
 
     fun addHistory(ctx: Context, pkg: String, build: Long, silent: Boolean) = synchronized(lock) {
         val s = state(ctx)
         val list = s.optJSONArray("history") ?: JSONArray()
+        // Одна и та же установка могла прийти дважды — второй раз не пишем.
+        for (i in 0 until list.length()) {
+            val h = list.optJSONObject(i) ?: continue
+            if (h.optString("package") == pkg && h.optLong("build") == build) return@synchronized
+        }
         val item = JSONObject().apply {
             put("at", now())
             put("package", pkg)
@@ -177,6 +220,7 @@ object StoreCore {
      * onlyPkg — поставить/обновить одну программу (кнопка на её странице).
      */
     fun check(ctx: Context, manual: Boolean, onlyPkg: String?) {
+        reconcile(ctx)
         if (!manual && !setting(ctx, "auto_update", true)) return
         val catalog = try {
             fetchCatalog()
@@ -201,6 +245,7 @@ object StoreCore {
             val installed = installedBuild(ctx, pkg)
             val needed = if (installed < 0) manual && onlyPkg == pkg else installed < build
             if (!needed) continue
+            if (inProgress(ctx, pkg)) continue
             if (!manual && setting(ctx, "night_only", false) && !isNight()) continue
             try {
                 val file = download(ctx, pkg, rel)

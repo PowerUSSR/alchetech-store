@@ -403,7 +403,13 @@ class AppsTab extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 16),
-          if (home.error != null)
+          if (home.error != null && home.apps.isNotEmpty)
+            const Padding(
+              padding: EdgeInsets.only(left: 4),
+              child: Text('Не удалось проверить сервер, попробуем позже',
+                  style: TextStyle(fontSize: 13, color: _muted)),
+            )
+          else if (home.error != null)
             _banner(Icons.wifi_off, const Color(0xFFFBE3E1), home.error!, '')
           else if (home.loading)
             const Padding(
