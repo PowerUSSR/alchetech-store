@@ -1,0 +1,345 @@
+package ru.alchetech.alchetech_store
+
+// АлХиТех Приложения: вся работа с установкой — здесь, на Kotlin.
+// Её вызывают и экран магазина (через MethodChannel), и фоновая проверка
+// (UpdateWorker), поэтому обновления ставятся, даже когда магазин закрыт.
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.os.Build
+import android.os.PowerManager
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+object StoreCore {
+    const val CATALOG_URL =
+        "https://chatcoop.a-vago.ru/dl/vw33759ty1ulx9y1gc4p/store/store.json"
+    private const val PREFS = "store_native"
+    private const val NOTIFY_CHANNEL = "store_install"
+
+    /** Открыт ли сейчас экран магазина (тогда окно подтверждения можно показать сразу). */
+    @Volatile
+    var isForeground = false
+
+    private val lock = Any()
+
+    private fun now(): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+
+    // ---------- настройки (их пишет Flutter в FlutterSharedPreferences) ----------
+
+    private fun flutterPrefs(ctx: Context) =
+        ctx.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+
+    fun setting(ctx: Context, key: String, def: Boolean): Boolean =
+        flutterPrefs(ctx).getBoolean("flutter.$key", def)
+
+    fun channel(ctx: Context): String =
+        flutterPrefs(ctx).getString("flutter.channel", "stable") ?: "stable"
+
+    // ---------- состояние для экрана ----------
+
+    fun state(ctx: Context): JSONObject = synchronized(lock) {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("state", null)
+        try {
+            if (raw == null) JSONObject() else JSONObject(raw)
+        } catch (e: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun saveState(ctx: Context, s: JSONObject) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("state", s.toString()).apply()
+    }
+
+    fun setAppState(
+        ctx: Context,
+        pkg: String,
+        status: String,
+        progress: Double,
+        build: Long,
+        message: String,
+    ) = synchronized(lock) {
+        val s = state(ctx)
+        val apps = s.optJSONObject("apps") ?: JSONObject()
+        apps.put(pkg, JSONObject().apply {
+            put("status", status)
+            put("progress", progress)
+            put("build", build)
+            put("message", message)
+            put("at", now())
+        })
+        s.put("apps", apps)
+        saveState(ctx, s)
+    }
+
+    fun appStatus(ctx: Context, pkg: String): String =
+        state(ctx).optJSONObject("apps")?.optJSONObject(pkg)?.optString("status") ?: ""
+
+    fun addHistory(ctx: Context, pkg: String, build: Long, silent: Boolean) = synchronized(lock) {
+        val s = state(ctx)
+        val list = s.optJSONArray("history") ?: JSONArray()
+        val item = JSONObject().apply {
+            put("at", now())
+            put("package", pkg)
+            put("build", build)
+            put("silent", silent)
+        }
+        val out = JSONArray().put(item)
+        for (i in 0 until minOf(list.length(), 29)) out.put(list.get(i))
+        s.put("history", out)
+        saveState(ctx, s)
+    }
+
+    fun logError(ctx: Context, area: String, e: Throwable) = logError(ctx, area, e.toString())
+
+    fun logError(ctx: Context, area: String, text: String) = synchronized(lock) {
+        val s = state(ctx)
+        val list = s.optJSONArray("errors") ?: JSONArray()
+        val out = JSONArray().put(JSONObject().apply {
+            put("at", now())
+            put("area", area)
+            put("text", text.take(400))
+        })
+        for (i in 0 until minOf(list.length(), 14)) out.put(list.get(i))
+        s.put("errors", out)
+        saveState(ctx, s)
+    }
+
+    private fun markCheck(ctx: Context) = synchronized(lock) {
+        val s = state(ctx)
+        s.put("lastCheck", now())
+        saveState(ctx, s)
+    }
+
+    // ---------- что установлено ----------
+
+    /** Номер сборки установленной программы, или -1, если её нет. */
+    fun installedBuild(ctx: Context, pkg: String): Long = try {
+        val info = ctx.packageManager.getPackageInfo(pkg, 0)
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
+        else @Suppress("DEPRECATION") info.versionCode.toLong()
+    } catch (e: PackageManager.NameNotFoundException) {
+        -1L
+    }
+
+    // ---------- проверка и установка ----------
+
+    private fun httpGet(url: String): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000
+        c.readTimeout = 20000
+        c.setRequestProperty("Cache-Control", "no-cache")
+        try {
+            if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode} для $url")
+            return c.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    fun fetchCatalog(): JSONObject = JSONObject(httpGet(CATALOG_URL))
+
+    /** Телефоном сейчас пользуются: экран включён или идёт разговор. */
+    private fun isBusy(ctx: Context): Boolean {
+        val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val inCall = audio.mode == AudioManager.MODE_IN_CALL ||
+            audio.mode == AudioManager.MODE_IN_COMMUNICATION ||
+            audio.mode == AudioManager.MODE_RINGTONE
+        val power = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return inCall || power.isInteractive
+    }
+
+    private fun isNight(): Boolean {
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return h in 2..4
+    }
+
+    /**
+     * Проверить каталог и обновить программы.
+     * manual = true — человек нажал кнопку: ставим сразу, без ожидания.
+     * onlyPkg — поставить/обновить одну программу (кнопка на её странице).
+     */
+    fun check(ctx: Context, manual: Boolean, onlyPkg: String?) {
+        if (!manual && !setting(ctx, "auto_update", true)) return
+        val catalog = try {
+            fetchCatalog()
+        } catch (e: Exception) {
+            logError(ctx, "catalog", e)
+            throw e
+        }
+        markCheck(ctx)
+        val apps = catalog.optJSONArray("apps") ?: return
+        val ch = channel(ctx)
+        // Сам магазин обновляем последним: после его установки процесс перезапустится.
+        val ordered = (0 until apps.length()).map { apps.getJSONObject(it) }
+            .sortedBy { if (it.optString("package") == ctx.packageName) 1 else 0 }
+
+        for (app in ordered) {
+            val pkg = app.optString("package")
+            if (pkg.isEmpty() || app.optBoolean("comingSoon")) continue
+            if (onlyPkg != null && pkg != onlyPkg) continue
+            val channels = app.optJSONObject("channels") ?: continue
+            val rel = channels.optJSONObject(ch) ?: channels.optJSONObject("stable") ?: continue
+            val build = rel.optLong("build", 0)
+            val installed = installedBuild(ctx, pkg)
+            val needed = if (installed < 0) manual && onlyPkg == pkg else installed < build
+            if (!needed) continue
+            if (!manual && setting(ctx, "night_only", false) && !isNight()) continue
+            try {
+                val file = download(ctx, pkg, rel)
+                if (!manual && isBusy(ctx)) {
+                    setAppState(ctx, pkg, "waiting", 1.0, build,
+                        "Скачано. Установится, когда телефон не используется")
+                    continue
+                }
+                install(ctx, file, pkg, build)
+            } catch (e: Exception) {
+                setAppState(ctx, pkg, "error", 0.0, build, e.message ?: e.toString())
+                logError(ctx, "install:$pkg", e)
+            }
+        }
+    }
+
+    private fun downloadsDir(ctx: Context): File = File(ctx.cacheDir, "apk").apply { mkdirs() }
+
+    fun downloadsSize(ctx: Context): Long =
+        downloadsDir(ctx).listFiles()?.sumOf { it.length() } ?: 0L
+
+    fun clearDownloads(ctx: Context): Long {
+        val size = downloadsSize(ctx)
+        downloadsDir(ctx).listFiles()?.forEach { it.delete() }
+        return size
+    }
+
+    private fun sha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun download(ctx: Context, pkg: String, rel: JSONObject): File {
+        val build = rel.optLong("build", 0)
+        val url = rel.getString("url")
+        val expected = rel.optString("sha256").lowercase()
+        val file = File(downloadsDir(ctx), "$pkg-$build.apk")
+        if (file.exists() && expected.isNotEmpty() && sha256(file) == expected) return file
+
+        // Старые скачанные версии этой программы больше не нужны.
+        downloadsDir(ctx).listFiles()?.filter { it.name.startsWith("$pkg-") }?.forEach { it.delete() }
+
+        setAppState(ctx, pkg, "downloading", 0.0, build, "Скачивается")
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000
+        c.readTimeout = 30000
+        try {
+            if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode} при скачивании")
+            val total = rel.optLong("size", c.contentLengthLong)
+            var got = 0L
+            var lastSaved = 0L
+            c.inputStream.use { input ->
+                file.outputStream().use { out ->
+                    val buf = ByteArray(1 shl 16)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        got += n
+                        if (total > 0 && got - lastSaved > 2_000_000) {
+                            lastSaved = got
+                            setAppState(ctx, pkg, "downloading", got.toDouble() / total, build,
+                                "Скачано ${got / 1_000_000} из ${total / 1_000_000} МБ")
+                        }
+                    }
+                }
+            }
+        } finally {
+            c.disconnect()
+        }
+        if (expected.isNotEmpty() && sha256(file) != expected) {
+            file.delete()
+            throw Exception("Файл скачался с ошибкой (не совпала контрольная сумма)")
+        }
+        return file
+    }
+
+    fun install(ctx: Context, file: File, pkg: String, build: Long) {
+        setAppState(ctx, pkg, "installing", 1.0, build, "Устанавливается")
+        val installer = ctx.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(pkg)
+        if (Build.VERSION.SDK_INT >= 31) {
+            // Без окна «Установить?», если магазин — установщик этой программы.
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        val id = installer.createSession(params)
+        installer.openSession(id).use { session ->
+            file.inputStream().use { input ->
+                session.openWrite("base.apk", 0, file.length()).use { out ->
+                    input.copyTo(out)
+                    session.fsync(out)
+                }
+            }
+            val intent = Intent(ctx, InstallReceiver::class.java)
+                .putExtra("pkg", pkg)
+                .putExtra("build", build)
+                .putExtra("file", file.absolutePath)
+            var flags = PendingIntent.FLAG_UPDATE_CURRENT
+            if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
+            val pi = PendingIntent.getBroadcast(ctx, id, intent, flags)
+            session.commit(pi.intentSender)
+        }
+    }
+
+    /** Android всё-таки просит подтвердить: уведомление «Нажмите, чтобы установить». */
+    fun notifyConfirm(ctx: Context, pkg: String, confirm: Intent) {
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel(NOTIFY_CHANNEL, "Установка обновлений",
+                    NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pi = PendingIntent.getActivity(ctx, pkg.hashCode(), confirm,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val name = when (pkg) {
+            "ru.alchetech.chat" -> "АлХиТех Чат"
+            ctx.packageName -> "АлХиТех Приложения"
+            else -> pkg
+        }
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, NOTIFY_CHANNEL)
+        else @Suppress("DEPRECATION") Notification.Builder(ctx)
+        val n = builder
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Обновление готово: $name")
+            .setContentText("Нажмите, чтобы установить")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(pkg.hashCode(), n)
+    }
+}
