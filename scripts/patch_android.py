@@ -14,16 +14,18 @@ s = re.sub(r"minSdk = [^\n]+", "minSdk = 26", s)
 if "key.properties" not in s:
     # В Kotlin-скрипте сначала import, потом plugins { }, и только потом код.
     loader = (
-        "\n\nval keystoreProperties = java.util.Properties()\n"
+        "\n\nval keystoreProperties = Properties()\n"
         "val keystorePropertiesFile = rootProject.file(\"key.properties\")\n"
         "if (keystorePropertiesFile.exists()) {\n"
-        "    keystoreProperties.load(java.io.FileInputStream(keystorePropertiesFile))\n"
+        "    keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n"
         "}\n"
     )
     m = re.search(r"plugins \{.*?\n\}", s, re.S)
     if not m:
         sys.exit("НЕ ПОЛУЧИЛОСЬ: в build.gradle.kts нет блока plugins")
     s = s[: m.end()] + loader + s[m.end():]
+    # Внутри Gradle слово java занято, поэтому классы подключаем через import.
+    s = "import java.util.Properties\nimport java.io.FileInputStream\n\n" + s
     s = s.replace(
         "    buildTypes {",
         "    signingConfigs {\n"
