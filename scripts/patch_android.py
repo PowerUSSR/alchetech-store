@@ -44,12 +44,21 @@ if "key.properties" not in s:
         'signingConfig = signingConfigs.getByName("release")',
     )
 
+# Правила для R8 (android/app/proguard-rules.pro) — подключаем явно.
+if "proguard-rules.pro" not in s:
+    s = s.replace(
+        'signingConfig = signingConfigs.getByName("release")',
+        'signingConfig = signingConfigs.getByName("release")\n'
+        '            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")',
+        1,
+    )
+
 if "work-runtime-ktx" not in s:
     s += '\ndependencies {\n    implementation("androidx.work:work-runtime-ktx:2.10.0")\n}\n'
 
 open(gradle, "w", encoding="utf-8").write(s)
 
-for need in ['applicationId = "ru.alchetech.store"', "minSdk = 26",
+for need in ['applicationId = "ru.alchetech.store"', "minSdk = 26", "proguard-rules.pro",
              'getByName("release")', "work-runtime-ktx"]:
     if need not in s:
         sys.exit("НЕ ПОЛУЧИЛОСЬ поправить build.gradle.kts: нет " + need)
