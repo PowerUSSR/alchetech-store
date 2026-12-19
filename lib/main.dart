@@ -314,8 +314,7 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return [
       for (final e in a.entries)
         if (e.value is Map &&
-            ['downloading', 'installing', 'waiting', 'pending_user']
-                .contains((e.value as Map)['status']))
+            ['downloading', 'installing'].contains((e.value as Map)['status']))
           e.key.toString(),
     ];
   }
@@ -896,7 +895,13 @@ class UpdatesTab extends StatelessWidget {
                   ),
                 if (st != null && busy)
                   Text(st['message']?.toString() ?? '', style: const TextStyle(fontSize: 12, color: _muted))
-                else
+                else ...[
+                  if (st != null && (st['status'] == 'waiting' || st['status'] == 'error' || st['status'] == 'pending_user'))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(st['message']?.toString() ?? '',
+                          style: const TextStyle(fontSize: 12, color: _muted)),
+                    ),
                   Align(
                     alignment: Alignment.centerLeft,
                     child: FilledButton(
@@ -905,6 +910,7 @@ class UpdatesTab extends StatelessWidget {
                       child: const Text('Обновить сейчас'),
                     ),
                   ),
+                ],
               ],
             ),
           ),
