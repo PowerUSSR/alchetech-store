@@ -261,7 +261,18 @@ def load_apps():
     return load_json(APPS, DEFAULT_APPS)
 
 
+def fix_dirs():
+    """Папки каталога должны быть открыты для nginx (rwxr-xr-x).
+    Другие скрипты в /opt/matrix/dl могут менять права — возвращаем их."""
+    for d in (OUT_DIR, APK_DIR):
+        os.makedirs(d, exist_ok=True)
+        if os.stat(d).st_mode & 0o777 != 0o755:
+            os.chmod(d, 0o755)
+            log("права папки исправлены:", d)
+
+
 def cmd_sync():
+    fix_dirs()
     apps_cfg = load_apps()
     state = load_json(STATE, {})
     changed = False
