@@ -27,6 +27,7 @@ class MainActivity : FlutterActivity() {
                         }
                         "state" -> {
                             StoreCore.reconcile(this)
+                            StoreCore.clearStuckDownloads(this)
                             result.success(StoreCore.state(this).toString())
                         }
                         "runNow" -> {

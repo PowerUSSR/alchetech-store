@@ -120,7 +120,8 @@ object StoreCore {
     /** Идёт ли уже скачивание или установка этой программы (не старше 10 минут). */
     private fun inProgress(ctx: Context, pkg: String): Boolean {
         val a = state(ctx).optJSONObject("apps")?.optJSONObject(pkg) ?: return false
-        if (a.optString("status") !in listOf("downloading", "installing")) return false
+        if (pkg in downloadingNow) return true
+        if (a.optString("status") != "installing") return false
         val at = try {
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).parse(a.optString("at"))?.time ?: 0L
         } catch (e: Exception) { 0L }
@@ -271,11 +272,14 @@ object StoreCore {
             if (!needed) continue
             if (inProgress(ctx, pkg)) continue
             if (!manual && setting(ctx, "night_only", false) && !isNight()) continue
+            // Эту же программу уже качает другая проверка.
+            if (!downloadingNow.add(pkg)) continue
             try {
                 val file = download(ctx, pkg, rel)
                 if (!manual) {
                     setAppState(ctx, pkg, "waiting", 1.0, build,
                         "Скачано. Установится, когда телефон не используется")
+                    downloadingNow.remove(pkg)
                     if (!waitUntilIdle(ctx, deadline)) {
                         waiting = true
                         continue
@@ -287,6 +291,8 @@ object StoreCore {
             } catch (e: Exception) {
                 setAppState(ctx, pkg, "error", 0.0, build, e.message ?: e.toString())
                 logError(ctx, "install:$pkg", e)
+            } finally {
+                downloadingNow.remove(pkg)
             }
         }
         return waiting
@@ -319,49 +325,108 @@ object StoreCore {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
+    // Что скачивается прямо сейчас. Живёт в памяти: если Android закрыл магазин
+    // посреди скачивания, список пуст — и видно, что полоска стоит впустую.
+    private val downloadingNow = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Скачать APK. Связь оборвалась — продолжаем с того же места, а не сначала:
+     * до пяти попыток сразу, а потом при следующем запуске.
+     */
     private fun download(ctx: Context, pkg: String, rel: JSONObject): File {
         val build = rel.optLong("build", 0)
-        val url = rel.getString("url")
         val expected = rel.optString("sha256").lowercase()
         val file = File(downloadsDir(ctx), "$pkg-$build.apk")
         if (file.exists() && expected.isNotEmpty() && sha256(file) == expected) return file
 
+        val part = File(downloadsDir(ctx), "$pkg-$build.part")
         // Старые скачанные версии этой программы больше не нужны.
-        downloadsDir(ctx).listFiles()?.filter { it.name.startsWith("$pkg-") }?.forEach { it.delete() }
+        downloadsDir(ctx).listFiles()
+            ?.filter { it.name.startsWith("$pkg-") && it != part }
+            ?.forEach { it.delete() }
 
-        setAppState(ctx, pkg, "downloading", 0.0, build, "Скачивается")
-        val c = URL(url).openConnection() as HttpURLConnection
+        var attempt = 1
+        while (true) {
+            try {
+                downloadPart(ctx, pkg, rel, part)
+                break
+            } catch (e: java.io.IOException) {
+                if (attempt >= 5) throw e
+                attempt++
+                setAppState(ctx, pkg, "downloading", progress(part, rel), build, "Связь прервалась, продолжаю…")
+                Thread.sleep(3000)
+            }
+        }
+        if (expected.isNotEmpty() && sha256(part) != expected) {
+            part.delete()
+            throw Exception("Файл скачался с ошибкой (не совпала контрольная сумма)")
+        }
+        if (!part.renameTo(file)) throw Exception("Не удалось сохранить файл")
+        return file
+    }
+
+    private fun progress(part: File, rel: JSONObject): Double {
+        val total = rel.optLong("size", 0L)
+        return if (total > 0) (part.length().toDouble() / total).coerceIn(0.0, 1.0) else 0.0
+    }
+
+    private fun downloadPart(ctx: Context, pkg: String, rel: JSONObject, part: File) {
+        val build = rel.optLong("build", 0)
+        val total = rel.optLong("size", 0L)
+        if (total > 0 && part.length() > total) part.delete()
+        var got = part.length()
+        if (total > 0 && got == total) return
+        setAppState(ctx, pkg, "downloading", progress(part, rel), build, "Скачивается")
+        val c = URL(rel.getString("url")).openConnection() as HttpURLConnection
         c.connectTimeout = 15000
         c.readTimeout = 30000
+        // Без сжатия, иначе размер и место продолжения не совпадут.
+        c.setRequestProperty("Accept-Encoding", "identity")
+        if (got > 0) c.setRequestProperty("Range", "bytes=$got-")
         try {
-            if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode} при скачивании")
-            val total = rel.optLong("size", c.contentLengthLong)
-            var got = 0L
-            var lastSaved = 0L
+            val code = c.responseCode
+            // Сервер отдал файл целиком — начинаем сначала.
+            if (code == 200) got = 0L
+            else if (code == 416) {
+                part.delete()
+                throw java.io.IOException("Сервер не смог продолжить скачивание")
+            } else if (code != 206) throw Exception("HTTP $code при скачивании")
+            var savedAt = 0L
             c.inputStream.use { input ->
-                file.outputStream().use { out ->
+                java.io.FileOutputStream(part, got > 0).use { out ->
                     val buf = ByteArray(1 shl 16)
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         got += n
-                        if (total > 0 && got - lastSaved > 2_000_000) {
-                            lastSaved = got
+                        val now = System.currentTimeMillis()
+                        if (total > 0 && now - savedAt > 700) {
+                            savedAt = now
                             setAppState(ctx, pkg, "downloading", got.toDouble() / total, build,
                                 "Скачано ${got / 1_000_000} из ${total / 1_000_000} МБ")
                         }
                     }
                 }
             }
+            if (total > 0 && got < total) throw java.io.IOException("Скачалось не полностью")
         } finally {
             c.disconnect()
         }
-        if (expected.isNotEmpty() && sha256(file) != expected) {
-            file.delete()
-            throw Exception("Файл скачался с ошибкой (не совпала контрольная сумма)")
+    }
+
+    /**
+     * Полоска «Скачивается» без самого скачивания: магазин закрыли посреди
+     * дела. Снимаем её сразу, чтобы снова появилась кнопка «Обновить».
+     */
+    fun clearStuckDownloads(ctx: Context) = synchronized(lock) {
+        val apps = state(ctx).optJSONObject("apps") ?: return@synchronized
+        for (pkg in apps.keys().asSequence().toList()) {
+            val a = apps.optJSONObject(pkg) ?: continue
+            if (a.optString("status") != "downloading" || pkg in downloadingNow) continue
+            setAppState(ctx, pkg, "error", 0.0, a.optLong("build", 0),
+                "Скачивание прервалось. Нажмите «Обновить» — продолжится с того же места")
         }
-        return file
     }
 
     fun install(ctx: Context, file: File, pkg: String, build: Long) {
