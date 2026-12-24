@@ -122,6 +122,7 @@ class StoreReport {
         'channel': prefs.getString('channel') ?? 'stable',
       },
       'lastCheck': state['lastCheck'],
+      'checks': state['checks'] ?? [],
       'appStates': state['apps'],
       'history': state['history'],
       'errors': state['errors'] ?? [],

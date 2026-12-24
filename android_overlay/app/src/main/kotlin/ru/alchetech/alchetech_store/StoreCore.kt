@@ -168,6 +168,11 @@ object StoreCore {
     private fun markCheck(ctx: Context) = synchronized(lock) {
         val s = state(ctx)
         s.put("lastCheck", now())
+        // Время последних проверок: видно, как часто Android нас будит.
+        val old = s.optJSONArray("checks") ?: JSONArray()
+        val checks = JSONArray().put(System.currentTimeMillis() / 1000)
+        for (i in 0 until minOf(old.length(), 29)) checks.put(old.get(i))
+        s.put("checks", checks)
         saveState(ctx, s)
     }
 
@@ -209,6 +214,22 @@ object StoreCore {
         return inCall || power.isInteractive
     }
 
+    /**
+     * Дождаться, пока телефоном перестанут пользоваться: 30 секунд подряд
+     * экран выключен и нет разговора. Раньше при включённом экране установка
+     * откладывалась до следующей проверки, то есть на час и больше.
+     * Android даёт фоновой задаче 10 минут, поэтому ждём не дольше [deadline].
+     */
+    private fun waitUntilIdle(ctx: Context, deadline: Long): Boolean {
+        var free = 0
+        while (true) {
+            free = if (isBusy(ctx)) 0 else free + 1
+            if (free > 3) return true
+            if (System.currentTimeMillis() > deadline) return false
+            Thread.sleep(10_000)
+        }
+    }
+
     private fun isNight(): Boolean {
         val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         return h in 2..4
@@ -218,18 +239,21 @@ object StoreCore {
      * Проверить каталог и обновить программы.
      * manual = true — человек нажал кнопку: ставим сразу, без ожидания.
      * onlyPkg — поставить/обновить одну программу (кнопка на её странице).
+     * Возвращает true, если обновление скачано, но ждёт, пока телефон освободится.
      */
-    fun check(ctx: Context, manual: Boolean, onlyPkg: String?) {
+    fun check(ctx: Context, manual: Boolean, onlyPkg: String?): Boolean {
+        val deadline = System.currentTimeMillis() + 8 * 60 * 1000L
+        var waiting = false
         reconcile(ctx)
-        if (!manual && !setting(ctx, "auto_update", true)) return
+        if (!manual && !setting(ctx, "auto_update", true)) return false
         val catalog = try {
             fetchCatalog()
         } catch (e: Exception) {
             logError(ctx, "catalog", e)
-            throw e
+            throw CatalogException(e)
         }
         markCheck(ctx)
-        val apps = catalog.optJSONArray("apps") ?: return
+        val apps = catalog.optJSONArray("apps") ?: return false
         val ch = channel(ctx)
         // Сам магазин обновляем последним: после его установки процесс перезапустится.
         val ordered = (0 until apps.length()).map { apps.getJSONObject(it) }
@@ -249,10 +273,15 @@ object StoreCore {
             if (!manual && setting(ctx, "night_only", false) && !isNight()) continue
             try {
                 val file = download(ctx, pkg, rel)
-                if (!manual && isBusy(ctx)) {
+                if (!manual) {
                     setAppState(ctx, pkg, "waiting", 1.0, build,
                         "Скачано. Установится, когда телефон не используется")
-                    continue
+                    if (!waitUntilIdle(ctx, deadline)) {
+                        waiting = true
+                        continue
+                    }
+                    // Пока ждали, человек мог нажать «Обновить» сам.
+                    if (installedBuild(ctx, pkg) >= build || inProgress(ctx, pkg)) continue
                 }
                 install(ctx, file, pkg, build)
             } catch (e: Exception) {
@@ -260,7 +289,11 @@ object StoreCore {
                 logError(ctx, "install:$pkg", e)
             }
         }
+        return waiting
     }
+
+    /** Нет связи с каталогом: в журнал уже записано, второй раз не нужно. */
+    class CatalogException(cause: Exception) : Exception(cause)
 
     private fun downloadsDir(ctx: Context): File = File(ctx.cacheDir, "apk").apply { mkdirs() }
 

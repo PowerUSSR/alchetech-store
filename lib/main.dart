@@ -250,6 +250,7 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     Native.schedule();
     refresh();
+    _askBackground();
     _poll = Timer.periodic(const Duration(seconds: 1), (_) => _pollState());
   }
 
@@ -289,6 +290,37 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
         loading = false;
       });
     }
+  }
+
+  /// Без «Работы в фоне» Android будит магазин раз в 4–20 часов вместо часа,
+  /// и обновления приходят с большим опозданием. Просим один раз.
+  Future<void> _askBackground() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool('battery_asked') ?? false) return;
+    if (await Native.isIgnoringBattery()) return;
+    await prefs.setBool('battery_asked', true);
+    if (!mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Чтобы программы обновлялись сами'),
+        content: const Text(
+          'Разрешите магазину работать в фоне. Он проверяет обновления раз в '
+          'час и ставит их, когда телефон не используется.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Позже'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Разрешить'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await Native.requestIgnoreBattery();
   }
 
   Future<void> _pollState() async {

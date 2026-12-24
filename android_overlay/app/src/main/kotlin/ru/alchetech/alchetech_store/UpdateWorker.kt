@@ -4,6 +4,7 @@ package ru.alchetech.alchetech_store
 // даже когда магазин закрыт и телефон перезагружали.
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -20,11 +21,22 @@ class UpdateWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
     override fun doWork(): Result {
         val manual = inputData.getBoolean("manual", false)
         val pkg = inputData.getString("pkg")
+        val isRetry = inputData.getBoolean("retry", false)
         return try {
-            StoreCore.check(applicationContext, manual, pkg)
-            Result.success()
+            val waiting = StoreCore.check(applicationContext, manual, pkg)
+            StoreReport.sendIfDue(applicationContext)
+            when {
+                !waiting -> Result.success()
+                isRetry -> Result.retry()
+                else -> {
+                    retrySoon(applicationContext)
+                    Result.success()
+                }
+            }
         } catch (e: Exception) {
-            StoreCore.logError(applicationContext, "worker", e)
+            if (e !is StoreCore.CatalogException) {
+                StoreCore.logError(applicationContext, "worker", e)
+            }
             if (manual) Result.failure() else Result.retry()
         }
     }
@@ -32,11 +44,23 @@ class UpdateWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
     companion object {
         private const val PERIODIC = "store-auto"
         private const val NOW = "store-now"
+        private const val RETRY = "store-retry"
+
+        /** Телефоном всё время пользовались: попробовать ещё через 15 минут. */
+        private fun retrySoon(ctx: Context) {
+            val req = OneTimeWorkRequestBuilder<UpdateWorker>()
+                .setInitialDelay(15, TimeUnit.MINUTES)
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
+                .setInputData(workDataOf("retry" to true))
+                .build()
+            WorkManager.getInstance(ctx).enqueueUniqueWork(RETRY, ExistingWorkPolicy.KEEP, req)
+        }
 
         fun schedule(ctx: Context) {
             val wm = WorkManager.getInstance(ctx)
             if (!StoreCore.setting(ctx, "auto_update", true)) {
                 wm.cancelUniqueWork(PERIODIC)
+                wm.cancelUniqueWork(RETRY)
                 return
             }
             val wifiOnly = StoreCore.setting(ctx, "wifi_only", false)
